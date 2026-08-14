@@ -34,7 +34,7 @@ jobs:
         env:
           HIK_DEVICE_URL: "http://217.29.138.128:4373"
           HIK_USERNAME: "admin"
-          HIK_PASSWORD: ${{ secrets.HIK_PASSWORD }}
+          HIK_PASSWORD: "Bahdela01"
           HIK_TIME_ZONE: "CST-3:00:00"
           HIK_NTP_SERVER: "51.145.123.29"
           HIK_NTP_PORT: "123"
