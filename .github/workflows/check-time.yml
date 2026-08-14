@@ -1,0 +1,42 @@
+name: Hikvision Device Time Checker
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hikvision-device-time-checker
+  cancel-in-progress: false
+
+jobs:
+  check-and-correct-time:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Check and correct Hikvision time settings
+        env:
+          HIK_DEVICE_URL: "http://217.29.138.128:4373"
+          HIK_USERNAME: "admin"
+          HIK_PASSWORD: ${{ secrets.HIK_PASSWORD }}
+          HIK_TIME_ZONE: "CST-3:00:00"
+          HIK_NTP_SERVER: "51.145.123.29"
+          HIK_NTP_PORT: "123"
+          HIK_NTP_INTERVAL: "60"
+        run: python hikvision_time_checker.py
