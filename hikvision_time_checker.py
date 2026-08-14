@@ -2,8 +2,6 @@
 """Keep a Hikvision device on the required NTP/time-zone settings.
 
 Designed for GitHub Actions, but it can also be run locally.
-The device password is intentionally read from HIK_PASSWORD so it is not
-published in this public repository.
 """
 
 from __future__ import annotations
@@ -20,11 +18,10 @@ from requests.auth import HTTPDigestAuth
 
 DEVICE_URL = os.getenv("HIK_DEVICE_URL", "http://217.29.138.128:4373").rstrip("/")
 USERNAME = os.getenv("HIK_USERNAME", "admin")
-PASSWORD = os.getenv("HIK_PASSWORD", "")
+PASSWORD = os.getenv("HIK_PASSWORD", "Bahdela01")
 
-# Settings shown in the Hikvision web interface.
 EXPECTED_TIME_MODE = "NTP"
-EXPECTED_TIME_ZONE = os.getenv("HIK_TIME_ZONE", "CST-3:00:00")  # POSIX UTC+03:00
+EXPECTED_TIME_ZONE = os.getenv("HIK_TIME_ZONE", "CST-3:00:00")
 EXPECTED_NTP_SERVER = os.getenv("HIK_NTP_SERVER", "51.145.123.29")
 EXPECTED_NTP_PORT = int(os.getenv("HIK_NTP_PORT", "123"))
 EXPECTED_NTP_INTERVAL = int(os.getenv("HIK_NTP_INTERVAL", "60"))
@@ -87,12 +84,6 @@ def xml_bytes(root: ET.Element) -> bytes:
 
 class HikvisionTimeKeeper:
     def __init__(self) -> None:
-        if not PASSWORD:
-            raise RuntimeError(
-                "HIK_PASSWORD is not set. Add it as a GitHub Actions secret "
-                "or export it before running locally."
-            )
-
         self.session = requests.Session()
         self.session.auth = HTTPDigestAuth(USERNAME, PASSWORD)
         self.session.headers.update({"Accept": "application/xml"})
@@ -100,14 +91,7 @@ class HikvisionTimeKeeper:
     def request(self, method: str, endpoint: str, data: bytes | None = None) -> requests.Response:
         url = f"{DEVICE_URL}{endpoint}"
         headers = {"Content-Type": "application/xml"} if data is not None else None
-        response = self.session.request(
-            method,
-            url,
-            data=data,
-            headers=headers,
-            timeout=TIMEOUT,
-        )
-        return response
+        return self.session.request(method, url, data=data, headers=headers, timeout=TIMEOUT)
 
     def get_xml(self, endpoint: str) -> tuple[requests.Response, Optional[ET.Element]]:
         response = self.request("GET", endpoint)
@@ -121,27 +105,19 @@ class HikvisionTimeKeeper:
     def put_xml(self, endpoint: str, root: ET.Element) -> None:
         response = self.request("PUT", endpoint, xml_bytes(root))
         if not response.ok:
-            raise RuntimeError(
-                f"PUT {endpoint} failed: HTTP {response.status_code}: {response.text[:1000]}"
-            )
-
-        # Hikvision can return HTTP 200 with a ResponseStatus XML body.
+            raise RuntimeError(f"PUT {endpoint} failed: HTTP {response.status_code}: {response.text[:1000]}")
         try:
             status_root = ET.fromstring(response.content)
             status_code = get_text(status_root, "statusCode")
             if status_code and status_code not in {"0", "1"}:
-                raise RuntimeError(
-                    f"PUT {endpoint} rejected by device: {response.text[:1000]}"
-                )
+                raise RuntimeError(f"PUT {endpoint} rejected by device: {response.text[:1000]}")
         except ET.ParseError:
             pass
 
     def enforce_time_mode_and_zone(self) -> bool:
         response, root = self.get_xml(TIME_ENDPOINT)
         if root is None:
-            raise RuntimeError(
-                f"GET {TIME_ENDPOINT} failed: HTTP {response.status_code}: {response.text[:1000]}"
-            )
+            raise RuntimeError(f"GET {TIME_ENDPOINT} failed: HTTP {response.status_code}: {response.text[:1000]}")
 
         current_mode = get_text(root, "timeMode")
         current_zone = get_text(root, "timeZone")
@@ -174,7 +150,6 @@ class HikvisionTimeKeeper:
         return changed
 
     def _patch_ntp_server(self, root: ET.Element) -> tuple[ET.Element, bool]:
-        # Some devices return NTPServer directly; others return NTPServerList.
         server = root if local_name(root.tag) == "NTPServer" else find_first(root, "NTPServer")
         if server is None:
             raise RuntimeError("Device returned NTP XML without an NTPServer node.")
@@ -193,7 +168,6 @@ class HikvisionTimeKeeper:
                 element.text = value
                 changed = True
 
-        # Prefer IP addressing because the configured NTP server is an IP.
         ensure("addressingFormat", "ipaddress")
 
         ip_element = child_by_name(server, "ipAddress")
@@ -203,7 +177,6 @@ class HikvisionTimeKeeper:
                 ip_element.text = EXPECTED_NTP_SERVER
                 changed = True
         elif host_element is not None:
-            # Some firmware uses hostName even when the value is an IPv4 address.
             if (host_element.text or "").strip() != EXPECTED_NTP_SERVER:
                 host_element.text = EXPECTED_NTP_SERVER
                 changed = True
@@ -227,7 +200,6 @@ class HikvisionTimeKeeper:
 
     def enforce_ntp_server(self) -> bool:
         last_error = None
-
         for endpoint in NTP_ITEM_ENDPOINTS:
             response, root = self.get_xml(endpoint)
             if root is None:
@@ -236,21 +208,15 @@ class HikvisionTimeKeeper:
 
             print(f"NTP configuration endpoint: {endpoint}")
             server, changed = self._patch_ntp_server(root)
-
             print(f"  NTP server : {get_text(server, 'ipAddress') or get_text(server, 'hostName') or 'unknown'}")
             print(f"  NTP port   : {get_text(server, 'portNo') or 'unknown'}")
-            print(
-                "  Interval   : "
-                f"{get_text(server, 'synchronizeInterval') or get_text(server, 'interval') or 'unknown'} min"
-            )
+            print(f"  Interval   : {get_text(server, 'synchronizeInterval') or get_text(server, 'interval') or 'unknown'} min")
 
             if not changed:
                 print("NTP server settings are already correct.")
                 return False
 
             print("Correcting NTP server settings...")
-
-            # If this is a list response, PUT only the NTPServer item to /1.
             put_endpoint = endpoint
             put_root = root
             if local_name(root.tag) != "NTPServer":
@@ -260,10 +226,7 @@ class HikvisionTimeKeeper:
             self.put_xml(put_endpoint, put_root)
             return True
 
-        raise RuntimeError(
-            "Could not read an NTP configuration endpoint. Last response: "
-            + (last_error or "unknown error")
-        )
+        raise RuntimeError("Could not read an NTP configuration endpoint. Last response: " + (last_error or "unknown error"))
 
     def verify(self) -> None:
         print("\nVerifying final device settings...")
@@ -274,9 +237,7 @@ class HikvisionTimeKeeper:
         mode = get_text(root, "timeMode")
         zone = get_text(root, "timeZone")
         if mode != EXPECTED_TIME_MODE or zone != EXPECTED_TIME_ZONE:
-            raise RuntimeError(
-                f"Verification failed: timeMode={mode!r}, timeZone={zone!r}"
-            )
+            raise RuntimeError(f"Verification failed: timeMode={mode!r}, timeZone={zone!r}")
 
         print("Verification passed.")
 
@@ -285,7 +246,7 @@ def main() -> int:
     print("Hikvision Device Time Checker")
     print(f"Device      : {DEVICE_URL}")
     print(f"Username    : {USERNAME}")
-    print("Password    : [hidden]")
+    print("Password    : [configured]")
     print(f"Required TZ : GMT+03:00 ({EXPECTED_TIME_ZONE})")
     print(f"Required NTP: {EXPECTED_NTP_SERVER}:{EXPECTED_NTP_PORT}")
     print(f"Interval    : {EXPECTED_NTP_INTERVAL} min")
