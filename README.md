@@ -6,8 +6,8 @@ This repository contains a Python + GitHub Actions automation that checks a Hikv
 
 The automation is configured for:
 
-- Device: `http://217.29.138.128:4373`
-- Username: `admin`
+- Device: `http://217.29.138.129:4111`
+- Username: `root`
 - Time synchronization mode: `NTP`
 - Time zone: `GMT+03:00`
 - Hikvision/POSIX time-zone value: `CST-3:00:00`
@@ -131,7 +131,7 @@ For example:
 
 ```powershell
 $env:HIK_DEVICE_URL="http://192.0.2.10:8080"
-$env:HIK_USERNAME="admin"
+$env:HIK_USERNAME="root"
 $env:HIK_PASSWORD="YOUR_PASSWORD"
 $env:HIK_NTP_SERVER="51.145.123.29"
 python hikvision_time_checker.py
