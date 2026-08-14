@@ -2,6 +2,9 @@
 """Keep a Hikvision device on the required NTP/time-zone settings.
 
 Designed for GitHub Actions, but it can also be run locally.
+The script first reads the current settings. If they already match the
+required values it makes no changes. It only sends PUT requests when a
+setting is actually different.
 """
 
 from __future__ import annotations
@@ -23,8 +26,8 @@ PASSWORD = os.getenv("HIK_PASSWORD", "Bahdela01")
 EXPECTED_TIME_MODE = "NTP"
 EXPECTED_TIME_ZONE = os.getenv("HIK_TIME_ZONE", "CST-3:00:00")
 EXPECTED_NTP_SERVER = os.getenv("HIK_NTP_SERVER", "51.145.123.29")
-EXPECTED_NTP_PORT = int(os.getenv("HIK_NTP_PORT", "123"))
-EXPECTED_NTP_INTERVAL = int(os.getenv("HIK_NTP_INTERVAL", "60"))
+EXPECTED_NTP_PORT = str(os.getenv("HIK_NTP_PORT", "123"))
+EXPECTED_NTP_INTERVAL = str(os.getenv("HIK_NTP_INTERVAL", "60"))
 
 TIME_ENDPOINT = "/ISAPI/System/time"
 NTP_ITEM_ENDPOINTS = (
@@ -88,12 +91,18 @@ class HikvisionTimeKeeper:
         self.session.auth = HTTPDigestAuth(USERNAME, PASSWORD)
         self.session.headers.update({"Accept": "application/xml"})
 
-    def request(self, method: str, endpoint: str, data: bytes | None = None) -> requests.Response:
+    def request(
+        self, method: str, endpoint: str, data: bytes | None = None
+    ) -> requests.Response:
         url = f"{DEVICE_URL}{endpoint}"
         headers = {"Content-Type": "application/xml"} if data is not None else None
-        return self.session.request(method, url, data=data, headers=headers, timeout=TIMEOUT)
+        return self.session.request(
+            method, url, data=data, headers=headers, timeout=TIMEOUT
+        )
 
-    def get_xml(self, endpoint: str) -> tuple[requests.Response, Optional[ET.Element]]:
+    def get_xml(
+        self, endpoint: str
+    ) -> tuple[requests.Response, Optional[ET.Element]]:
         response = self.request("GET", endpoint)
         if not response.ok:
             return response, None
@@ -105,19 +114,28 @@ class HikvisionTimeKeeper:
     def put_xml(self, endpoint: str, root: ET.Element) -> None:
         response = self.request("PUT", endpoint, xml_bytes(root))
         if not response.ok:
-            raise RuntimeError(f"PUT {endpoint} failed: HTTP {response.status_code}: {response.text[:1000]}")
+            raise RuntimeError(
+                f"PUT {endpoint} failed: HTTP {response.status_code}: "
+                f"{response.text[:1000]}"
+            )
+
         try:
             status_root = ET.fromstring(response.content)
             status_code = get_text(status_root, "statusCode")
             if status_code and status_code not in {"0", "1"}:
-                raise RuntimeError(f"PUT {endpoint} rejected by device: {response.text[:1000]}")
+                raise RuntimeError(
+                    f"PUT {endpoint} rejected by device: {response.text[:1000]}"
+                )
         except ET.ParseError:
             pass
 
     def enforce_time_mode_and_zone(self) -> bool:
         response, root = self.get_xml(TIME_ENDPOINT)
         if root is None:
-            raise RuntimeError(f"GET {TIME_ENDPOINT} failed: HTTP {response.status_code}: {response.text[:1000]}")
+            raise RuntimeError(
+                f"GET {TIME_ENDPOINT} failed: HTTP {response.status_code}: "
+                f"{response.text[:1000]}"
+            )
 
         current_mode = get_text(root, "timeMode")
         current_zone = get_text(root, "timeZone")
@@ -128,108 +146,140 @@ class HikvisionTimeKeeper:
         print(f"  Time mode  : {current_mode or 'unknown'}")
         print(f"  Time zone  : {current_zone or 'unknown'}")
 
-        changed = False
-        if current_mode != EXPECTED_TIME_MODE:
+        mode_ok = current_mode == EXPECTED_TIME_MODE
+        zone_ok = current_zone == EXPECTED_TIME_ZONE
+
+        if mode_ok and zone_ok:
+            print("Time mode and time zone are already correct. Leaving unchanged.")
+            return False
+
+        if not mode_ok:
             if not set_text(root, "timeMode", EXPECTED_TIME_MODE):
                 ns = namespace_from_tag(root.tag)
                 ET.SubElement(root, qname(ns, "timeMode")).text = EXPECTED_TIME_MODE
-            changed = True
 
-        if current_zone != EXPECTED_TIME_ZONE:
+        if not zone_ok:
             if not set_text(root, "timeZone", EXPECTED_TIME_ZONE):
                 ns = namespace_from_tag(root.tag)
                 ET.SubElement(root, qname(ns, "timeZone")).text = EXPECTED_TIME_ZONE
-            changed = True
 
-        if changed:
-            print("Correcting time mode/time zone...")
-            self.put_xml(TIME_ENDPOINT, root)
-        else:
-            print("Time mode and time zone are already correct.")
+        print("Time mode/time zone differs from required values. Correcting...")
+        self.put_xml(TIME_ENDPOINT, root)
+        return True
 
-        return changed
-
-    def _patch_ntp_server(self, root: ET.Element) -> tuple[ET.Element, bool]:
-        server = root if local_name(root.tag) == "NTPServer" else find_first(root, "NTPServer")
+    def read_ntp_values(
+        self, root: ET.Element
+    ) -> tuple[ET.Element, Optional[str], Optional[str], Optional[str]]:
+        server = (
+            root
+            if local_name(root.tag) == "NTPServer"
+            else find_first(root, "NTPServer")
+        )
         if server is None:
             raise RuntimeError("Device returned NTP XML without an NTPServer node.")
 
-        ns = namespace_from_tag(server.tag)
-        changed = False
+        current_server = get_text(server, "ipAddress") or get_text(server, "hostName")
+        current_port = get_text(server, "portNo")
+        current_interval = get_text(server, "synchronizeInterval") or get_text(
+            server, "interval"
+        )
+        return server, current_server, current_port, current_interval
 
-        def ensure(name: str, value: str) -> None:
-            nonlocal changed
-            element = child_by_name(server, name)
-            if element is None:
-                element = ET.SubElement(server, qname(ns, name))
-                element.text = value
-                changed = True
-            elif (element.text or "").strip() != value:
-                element.text = value
-                changed = True
+    def patch_existing_ntp_fields(self, server: ET.Element) -> None:
+        """Change only fields already returned by this firmware.
 
-        ensure("addressingFormat", "ipaddress")
-
+        This avoids adding optional XML nodes that some Hikvision firmware rejects
+        with HTTP 400 / Invalid Content.
+        """
         ip_element = child_by_name(server, "ipAddress")
         host_element = child_by_name(server, "hostName")
+        port_element = child_by_name(server, "portNo")
+        interval_element = child_by_name(server, "synchronizeInterval")
+        if interval_element is None:
+            interval_element = child_by_name(server, "interval")
+
         if ip_element is not None:
-            if (ip_element.text or "").strip() != EXPECTED_NTP_SERVER:
-                ip_element.text = EXPECTED_NTP_SERVER
-                changed = True
+            ip_element.text = EXPECTED_NTP_SERVER
         elif host_element is not None:
-            if (host_element.text or "").strip() != EXPECTED_NTP_SERVER:
-                host_element.text = EXPECTED_NTP_SERVER
-                changed = True
+            host_element.text = EXPECTED_NTP_SERVER
         else:
-            ET.SubElement(server, qname(ns, "ipAddress")).text = EXPECTED_NTP_SERVER
-            changed = True
+            raise RuntimeError(
+                "NTP server differs, but this firmware did not return an editable "
+                "ipAddress or hostName field."
+            )
 
-        ensure("portNo", str(EXPECTED_NTP_PORT))
+        if port_element is None:
+            raise RuntimeError(
+                "NTP port differs, but this firmware did not return an editable portNo field."
+            )
+        port_element.text = EXPECTED_NTP_PORT
 
-        interval = child_by_name(server, "synchronizeInterval")
-        if interval is None:
-            interval = child_by_name(server, "interval")
-        if interval is None:
-            ET.SubElement(server, qname(ns, "synchronizeInterval")).text = str(EXPECTED_NTP_INTERVAL)
-            changed = True
-        elif (interval.text or "").strip() != str(EXPECTED_NTP_INTERVAL):
-            interval.text = str(EXPECTED_NTP_INTERVAL)
-            changed = True
-
-        return server, changed
+        if interval_element is None:
+            raise RuntimeError(
+                "NTP interval differs, but this firmware did not return an editable "
+                "interval field."
+            )
+        interval_element.text = EXPECTED_NTP_INTERVAL
 
     def enforce_ntp_server(self) -> bool:
         last_error = None
+
         for endpoint in NTP_ITEM_ENDPOINTS:
             response, root = self.get_xml(endpoint)
             if root is None:
                 last_error = f"HTTP {response.status_code}: {response.text[:500]}"
                 continue
 
-            print(f"NTP configuration endpoint: {endpoint}")
-            server, changed = self._patch_ntp_server(root)
-            print(f"  NTP server : {get_text(server, 'ipAddress') or get_text(server, 'hostName') or 'unknown'}")
-            print(f"  NTP port   : {get_text(server, 'portNo') or 'unknown'}")
-            print(f"  Interval   : {get_text(server, 'synchronizeInterval') or get_text(server, 'interval') or 'unknown'} min")
+            server, current_server, current_port, current_interval = self.read_ntp_values(
+                root
+            )
 
-            if not changed:
-                print("NTP server settings are already correct.")
+            print(f"NTP configuration endpoint: {endpoint}")
+            print(f"  NTP server : {current_server or 'unknown'}")
+            print(f"  NTP port   : {current_port or 'unknown'}")
+            print(f"  Interval   : {current_interval or 'unknown'} min")
+
+            server_ok = current_server == EXPECTED_NTP_SERVER
+            port_ok = current_port == EXPECTED_NTP_PORT
+            interval_ok = current_interval == EXPECTED_NTP_INTERVAL
+
+            if server_ok and port_ok and interval_ok:
+                print("NTP server settings are already correct. Leaving unchanged.")
                 return False
 
-            print("Correcting NTP server settings...")
+            print("NTP settings differ from required values:")
+            if not server_ok:
+                print(
+                    f"  Server: {current_server or 'unknown'} -> {EXPECTED_NTP_SERVER}"
+                )
+            if not port_ok:
+                print(f"  Port: {current_port or 'unknown'} -> {EXPECTED_NTP_PORT}")
+            if not interval_ok:
+                print(
+                    f"  Interval: {current_interval or 'unknown'} -> "
+                    f"{EXPECTED_NTP_INTERVAL} min"
+                )
+
+            self.patch_existing_ntp_fields(server)
+
             put_endpoint = endpoint
             put_root = root
             if local_name(root.tag) != "NTPServer":
                 put_endpoint = "/ISAPI/System/time/ntpServers/1"
                 put_root = server
 
+            print("Correcting NTP settings...")
             self.put_xml(put_endpoint, put_root)
             return True
 
-        raise RuntimeError("Could not read an NTP configuration endpoint. Last response: " + (last_error or "unknown error"))
+        raise RuntimeError(
+            "Could not read an NTP configuration endpoint. Last response: "
+            + (last_error or "unknown error")
+        )
 
     def verify(self) -> None:
         print("\nVerifying final device settings...")
+
         response, root = self.get_xml(TIME_ENDPOINT)
         if root is None:
             raise RuntimeError(f"Verification GET failed: HTTP {response.status_code}")
@@ -237,9 +287,40 @@ class HikvisionTimeKeeper:
         mode = get_text(root, "timeMode")
         zone = get_text(root, "timeZone")
         if mode != EXPECTED_TIME_MODE or zone != EXPECTED_TIME_ZONE:
-            raise RuntimeError(f"Verification failed: timeMode={mode!r}, timeZone={zone!r}")
+            raise RuntimeError(
+                f"Verification failed: timeMode={mode!r}, timeZone={zone!r}"
+            )
 
-        print("Verification passed.")
+        ntp_verified = False
+        last_error = None
+        for endpoint in NTP_ITEM_ENDPOINTS:
+            ntp_response, ntp_root = self.get_xml(endpoint)
+            if ntp_root is None:
+                last_error = (
+                    f"HTTP {ntp_response.status_code}: {ntp_response.text[:500]}"
+                )
+                continue
+
+            _, server, port, interval = self.read_ntp_values(ntp_root)
+            if (
+                server != EXPECTED_NTP_SERVER
+                or port != EXPECTED_NTP_PORT
+                or interval != EXPECTED_NTP_INTERVAL
+            ):
+                raise RuntimeError(
+                    "NTP verification failed: "
+                    f"server={server!r}, port={port!r}, interval={interval!r}"
+                )
+            ntp_verified = True
+            break
+
+        if not ntp_verified:
+            raise RuntimeError(
+                "Could not verify NTP settings. Last response: "
+                + (last_error or "unknown error")
+            )
+
+        print("Verification passed: all required time settings are correct.")
 
 
 def main() -> int:
@@ -260,9 +341,9 @@ def main() -> int:
         keeper.verify()
 
         if time_changed or ntp_changed:
-            print("\nRESULT: Device configuration was corrected successfully.")
+            print("\nRESULT: Incorrect settings were found and corrected successfully.")
         else:
-            print("\nRESULT: Device configuration already matched the required settings.")
+            print("\nRESULT: All settings were already correct. No changes were made.")
         return 0
     except requests.RequestException as exc:
         print(f"\nNETWORK ERROR: {exc}", file=sys.stderr)
