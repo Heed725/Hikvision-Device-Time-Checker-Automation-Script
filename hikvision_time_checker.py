@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from typing import Optional
@@ -146,7 +147,7 @@ class HikvisionTimeKeeper:
         print(f"  Time mode  : {current_mode or 'unknown'}")
         print(f"  Time zone  : {current_zone or 'unknown'}")
 
-        mode_ok = current_mode == EXPECTED_TIME_MODE
+        mode_ok = (current_mode or "").strip().upper() == EXPECTED_TIME_MODE
         zone_ok = current_zone == EXPECTED_TIME_ZONE
 
         if mode_ok and zone_ok:
@@ -163,9 +164,81 @@ class HikvisionTimeKeeper:
                 ns = namespace_from_tag(root.tag)
                 ET.SubElement(root, qname(ns, "timeZone")).text = EXPECTED_TIME_ZONE
 
+        if not mode_ok:
+            print(
+                f"AUTO-REPAIR: time mode is {current_mode or 'unknown'}; "
+                f"switching it to {EXPECTED_TIME_MODE}."
+            )
+        if not zone_ok:
+            print(
+                f"AUTO-REPAIR: time zone is {current_zone or 'unknown'}; "
+                f"switching it to {EXPECTED_TIME_ZONE}."
+            )
+
         print("Time mode/time zone differs from required values. Correcting...")
-        self.put_xml(TIME_ENDPOINT, root)
-        return True
+        try:
+            self.put_xml(TIME_ENDPOINT, root)
+        except RuntimeError as full_payload_error:
+            # Some Hikvision firmware returns read-only fields in GET /time and then
+            # rejects that same full document on PUT. Retry with only writable fields.
+            print(
+                "Full time document was rejected; retrying with a minimal "
+                "Hikvision Time payload."
+            )
+            ns = namespace_from_tag(root.tag)
+            minimal_root = ET.Element(root.tag, root.attrib)
+            ET.SubElement(minimal_root, qname(ns, "timeMode")).text = (
+                EXPECTED_TIME_MODE
+            )
+            if current_local_time:
+                ET.SubElement(minimal_root, qname(ns, "localTime")).text = (
+                    current_local_time
+                )
+            ET.SubElement(minimal_root, qname(ns, "timeZone")).text = (
+                EXPECTED_TIME_ZONE
+            )
+            try:
+                self.put_xml(TIME_ENDPOINT, minimal_root)
+            except RuntimeError as minimal_payload_error:
+                raise RuntimeError(
+                    "Could not switch the device from "
+                    f"{current_mode or 'unknown'} to {EXPECTED_TIME_MODE}. "
+                    f"Full payload error: {full_payload_error}; "
+                    f"minimal payload error: {minimal_payload_error}"
+                ) from minimal_payload_error
+
+        # Give the device a moment to apply NTP mode, then confirm this repair
+        # immediately instead of waiting until the end of the run.
+        for attempt in range(1, 4):
+            if attempt > 1:
+                time.sleep(2)
+            verify_response, verify_root = self.get_xml(TIME_ENDPOINT)
+            if verify_root is None:
+                print(
+                    f"AUTO-REPAIR verification attempt {attempt}/3 failed: "
+                    f"HTTP {verify_response.status_code}"
+                )
+                continue
+            repaired_mode = get_text(verify_root, "timeMode")
+            repaired_zone = get_text(verify_root, "timeZone")
+            if (
+                (repaired_mode or "").strip().upper() == EXPECTED_TIME_MODE
+                and repaired_zone == EXPECTED_TIME_ZONE
+            ):
+                print(
+                    "AUTO-REPAIR confirmed: device time mode is NTP and "
+                    "the time zone is correct."
+                )
+                return True
+            print(
+                f"AUTO-REPAIR verification attempt {attempt}/3: "
+                f"timeMode={repaired_mode!r}, timeZone={repaired_zone!r}"
+            )
+
+        raise RuntimeError(
+            "The device accepted the time update but did not remain in NTP mode "
+            "after three verification attempts."
+        )
 
     def read_ntp_values(
         self, root: ET.Element
