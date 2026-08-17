@@ -83,6 +83,11 @@ def set_text(root: ET.Element, name: str, value: str) -> bool:
 
 
 def xml_bytes(root: ET.Element) -> bytes:
+    # Hikvision firmware may report "MessageParametersLack: timeMode" when
+    # ElementTree emits <ns0:Time>. Register the device namespace as the
+    # default so the payload is serialized as <Time xmlns="...">.
+    namespace = namespace_from_tag(root.tag)
+    ET.register_namespace("", namespace)
     return ET.tostring(root, encoding="utf-8", xml_declaration=True)
 
 
